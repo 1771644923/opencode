@@ -1,0 +1,201 @@
+name: Auto Test Generation
+
+on:
+  pull_request:
+    types: [opened, synchronize, edited]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'PR number to generate tests for'
+        required: true
+        type: number
+
+jobs:
+  detect-changes:
+    name: Detect Code Changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      has-api-changes: ${{ steps.filter.outputs.api }}
+      has-package-changes: ${{ steps.filter.outputs.packages }}
+      changed-files: ${{ steps.changes.outputs.files }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect API route changes
+        id: filter
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            api:
+              - 'packages/**/src/routes/api/**'
+              - 'packages/**/app/api/**'
+              - 'packages/**/pages/api/**'
+            packages:
+              - 'packages/*/src/**/*.ts'
+              - 'packages/*/src/**/*.tsx'
+
+      - name: Get changed files
+        id: changes
+        if: steps.filter.outputs.api == 'true' || steps.filter.outputs.packages == 'true'
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            PR_NUMBER="${{ github.event.inputs.pr_number }}"
+          else
+            PR_NUMBER="${{ github.event.pull_request.number }}"
+          fi
+          FILES=$(gh api /repos/${{ github.repository }}/pulls/${PR_NUMBER}/files --jq '[.[] | select(.status != "removed") | .filename] | join(",")')
+          echo "files=$FILES" >> $GITHUB_OUTPUT
+          echo "Changed files: $FILES"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  generate-tests:
+    name: Generate Auto Tests
+    needs: detect-changes
+    if: needs.detect-changes.outputs.has-api-changes == 'true' || needs.detect-changes.outputs.has-package-changes == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+
+      - name: Install opencode
+        run: curl -fsSL https://opencode.ai/install | bash
+
+      - name: Get PR number
+        id: pr-number
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "number=${{ github.event.inputs.pr_number }}" >> $GITHUB_OUTPUT
+          else
+            echo "number=${{ github.event.pull_request.number }}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Get PR details
+        id: pr-details
+        run: |
+          gh api /repos/${{ github.repository }}/pulls/${{ steps.pr-number.outputs.number }} > pr_data.json
+          echo "title=$(jq -r .title pr_data.json)" >> $GITHUB_OUTPUT
+          echo "sha=$(jq -r .head.sha pr_data.json)" >> $GITHUB_OUTPUT
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Analyze changes and generate tests
+        id: generate
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OPENCODE_PERMISSION: '{ "bash": { "*": "deny", "gh*": "allow", "gh pr comment*": "deny" } }'
+          PR_TITLE: ${{ steps.pr-details.outputs.title }}
+          CHANGED_FILES: ${{ needs.detect-changes.outputs.changed-files }}
+        run: |
+          PR_BODY=$(jq -r .body pr_data.json)
+          PROMPT_FILE=$(mktemp)
+          
+          cat > "$PROMPT_FILE" << 'EOF'
+          你是一个专业的测试开发工程师。请分析以下代码变更，为新增或修改的代码生成自动化测试。
+
+          ## PR 信息
+          标题: PR_TITLE
+          描述: PR_BODY
+
+          ## 变更的文件
+          CHANGED_FILES
+
+          ## 你的任务
+          1. 分析每个变更的文件，识别:
+             - 新增的 API 路由
+             - 新增的业务逻辑函数
+             - 新增的组件或工具函数
+          
+          2. 对于每个需要测试的变更，生成完整的测试代码:
+             - 使用 Bun Test 框架
+             - 参考 packages/console/app/test/rateLimiter.test.ts 的测试风格
+             - 覆盖所有测试场景: 正常流、异常流、边界情况
+             - Mock 所有外部依赖（数据库、API 调用等）
+          
+          3. 测试文件放置位置:
+             - API 路由测试: packages/{package-name}/test/api/{name}.test.ts
+             - 单元测试: packages/{package-name}/test/unit/{name}.test.ts
+             - 工具函数测试: packages/{package-name}/test/util/{name}.test.ts
+
+          ## 输出格式
+          请按照以下 Markdown 格式输出:
+
+          ### 测试文件: {文件路径}
+
+          ```typescript
+          // 完整的测试代码
+          import { describe, expect, test } from 'bun/test'
+          // ... 更多代码
+          ```
+
+          ---
+
+          ## 重要提醒
+          - 只为**新增**或**修改**的代码生成测试
+          - 测试代码必须可以直接运行，包含所有必要的 import 和 mock
+          - 如果文件已存在测试，请标注【更新现有测试】
+          - 使用清晰、描述性的测试用例名称
+          - 为每个测试用例添加简短的注释说明
+
+          现在开始分析代码变更并生成测试代码。
+          EOF
+
+          # 替换占位符
+          sed -i "s|PR_TITLE|${PR_TITLE}|g" "$PROMPT_FILE"
+          sed -i "s|PR_BODY|${PR_BODY}|g" "$PROMPT_FILE"
+          sed -i "s|CHANGED_FILES|${CHANGED_FILES}|g" "$PROMPT_FILE"
+          
+          # 调用 opencode 生成测试
+          opencode run -m anthropic/claude-sonnet-4-5-20250514 -p "$PROMPT_FILE" > generated_tests.md
+
+      - name: Post generated tests as PR comment
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          COMMENT_BODY=$(cat generated_tests.md)
+          
+          # Check if bot comment already exists
+          EXISTING_COMMENT=$(gh api /repos/${{ github.repository }}/issues/${{ steps.pr-number.outputs.number }}/comments --jq '[.[] | select(.user.login == "opencode-agent[bot]" and .body | contains("🧪 自动生成的测试代码"))][0].id')
+          
+          if [ -n "$EXISTING_COMMENT" ]; then
+            gh api --method PATCH /repos/${{ github.repository }}/issues/comments/${EXISTING_COMMENT} -f body="$COMMENT_BODY"
+          else
+            gh api --method POST /repos/${{ github.repository }}/issues/${{ steps.pr-number.outputs.number }}/comments -f body="$COMMENT_BODY"
+          fi
+
+  summary:
+    name: Test Generation Summary
+    needs: [detect-changes, generate-tests]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Check results
+        run: |
+          echo "=== Auto Test Generation Summary ==="
+          echo "API Changes: ${{ needs.detect-changes.outputs.has-api-changes }}"
+          echo "Package Changes: ${{ needs.detect-changes.outputs.has-package-changes }}"
+          echo "Generation Status: ${{ needs.generate-tests.result }}"
+          
+          if [ "${{ needs.generate-tests.result }}" = "success" ]; then
+            echo "✅ Tests generated successfully!"
+            echo "📝 Check the PR comments for generated test code."
+          elif [ "${{ needs.detect-changes.outputs.has-api-changes }}" == "true" ] || [ "${{ needs.detect-changes.outputs.has-package-changes }}" == "true" ]; then
+            echo "❌ Test generation failed. Check the logs for details."
+          else
+            echo "ℹ️ No code changes requiring test generation detected."
+          fi

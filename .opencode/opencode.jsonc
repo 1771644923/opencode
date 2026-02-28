@@ -1,9 +1,20 @@
 {
   "$schema": "https://opencode.ai/config.json",
+  "model": "moonshot/Kimi-K2.5",
   "provider": {
-    "opencode": {
-      "options": {},
-    },
+    "moonshot": {
+      "name": "Moonshot AI (京东内部部署)",
+      "options": {
+        "apiKey": "pk-34008311-7035-4727-800c-059e397dc2f7",
+        "baseURL": "https://modelservice.jdcloud.com/v1"
+      },
+      "models": {
+        "Kimi-K2.5": {
+          "id": "Kimi-K2.5",
+          "name": "Kimi-K2.5"
+        }
+      }
+    }
   },
   "mcp": {},
   "tools": {
